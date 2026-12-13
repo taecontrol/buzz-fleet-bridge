@@ -88,7 +88,7 @@ async fn session(agent: &Agent, shared: &Arc<Shared>) -> Result<()> {
         agent,
         shared,
         channels: BTreeSet::new(),
-        dms: HashSet::new(),
+        dms: BTreeSet::new(),
     };
     loop {
         match conn.next_event(SILENCE_LIMIT).await? {
@@ -132,10 +132,10 @@ async fn session(agent: &Agent, shared: &Arc<Shared>) -> Result<()> {
 struct Session<'a> {
     agent: &'a Agent,
     shared: &'a Arc<Shared>,
-    /// Every channel and DM the agent belongs to, all followed by one
-    /// subscription: one per channel would burst past the relay's quota.
+    /// The channels and DMs the agent was in when it connected, followed by
+    /// one subscription: one per channel would burst past the relay's quota.
     channels: BTreeSet<String>,
-    dms: HashSet<String>,
+    dms: BTreeSet<String>,
 }
 
 impl Session<'_> {
@@ -147,26 +147,36 @@ impl Session<'_> {
     }
 
     /// The agent was added to (44100) or removed from (44101) a channel.
+    /// A new channel gets its own subscription, so the one for the channels
+    /// the agent connected with is never replaced and never misses a message.
     async fn on_notice(&mut self, conn: &mut NostrWsConnection, event: &Event) -> Result<()> {
         let Some(channel) = tag(event, "h") else {
             return Ok(());
         };
-        let at = event.created_at.as_secs();
         match event.kind.as_u16() {
             44100 => {
-                self.join(channel, tag(event, "t") == Some("dm"));
+                let is_dm = tag(event, "t") == Some("dm");
+                self.join(channel, is_dm);
                 // Look back for the mention that caused the invite.
-                self.subscribe(conn, at.saturating_sub(INVITE_LOOKBACK_SECS))
-                    .await
+                let since = event
+                    .created_at
+                    .as_secs()
+                    .saturating_sub(INVITE_LOOKBACK_SECS);
+                let filter = self.filter(&[channel], is_dm, since);
+                conn.send_raw(&json!(["REQ", format!("c:{channel}"), filter]))
+                    .await?;
             }
+            // The relay drops the channel from every subscription itself.
             44101 => {
                 self.channels.remove(channel);
                 self.dms.remove(channel);
+                conn.send_raw(&json!(["CLOSE", format!("c:{channel}")]))
+                    .await?;
                 tracing::info!(agent = %self.agent.slug, %channel, "left channel");
-                self.subscribe(conn, at).await
             }
-            _ => Ok(()),
+            _ => {}
         }
+        Ok(())
     }
 
     fn join(&mut self, channel: &str, is_dm: bool) {
@@ -176,18 +186,40 @@ impl Session<'_> {
         }
     }
 
-    /// Follows every channel from `since`, replacing the previous subscription.
+    /// Follows the channels the agent connected with, from `since`.
     async fn subscribe(&self, conn: &mut NostrWsConnection, since: u64) -> Result<()> {
-        if self.channels.is_empty() {
-            conn.send_raw(&json!(["CLOSE", "channels"])).await?;
-        } else {
-            conn.send_raw(&json!(["REQ", "channels", {
-                "kinds": MESSAGE_KINDS, "#h": self.channels, "since": since
-            }]))
-            .await?;
+        let channels: Vec<&str> = self
+            .channels
+            .difference(&self.dms)
+            .map(String::as_str)
+            .collect();
+        let dms: Vec<&str> = self.dms.iter().map(String::as_str).collect();
+        let mut request = vec![json!("REQ"), json!("channels")];
+        if !channels.is_empty() {
+            request.push(self.filter(&channels, false, since));
         }
-        tracing::debug!(agent = %self.agent.slug, channels = self.channels.len(), "following channels");
+        if !dms.is_empty() {
+            request.push(self.filter(&dms, true, since));
+        }
+        if request.len() > 2 {
+            conn.send_raw(&json!(request)).await?;
+        }
+        tracing::debug!(agent = %self.agent.slug, channels = channels.len(), dms = dms.len(), "following channels");
         Ok(())
+    }
+
+    /// Asks only for messages that can wake the agent: in channels, those
+    /// that mention it; in DMs, all of them. So plain channel traffic never
+    /// fills the relay's history page before a message that wakes the agent.
+    fn filter(&self, channels: &[&str], dms: bool, since: u64) -> serde_json::Value {
+        if dms {
+            json!({"kinds": MESSAGE_KINDS, "#h": channels, "since": since})
+        } else {
+            json!({
+                "kinds": MESSAGE_KINDS, "#h": channels,
+                "#p": [self.agent.pubkey().to_hex()], "since": since
+            })
+        }
     }
 
     async fn on_message(&mut self, conn: &mut NostrWsConnection, event: &Event) -> Result<()> {
