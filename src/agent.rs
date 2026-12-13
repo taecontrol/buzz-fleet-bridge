@@ -1,6 +1,6 @@
 //! One agent's connection: sign in, follow its channels, claim and wake.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,7 @@ async fn session(agent: &Agent, shared: &Arc<Shared>) -> Result<()> {
     let mut session = Session {
         agent,
         shared,
+        channels: BTreeSet::new(),
         dms: HashSet::new(),
     };
     loop {
@@ -95,7 +96,7 @@ async fn session(agent: &Agent, shared: &Arc<Shared>) -> Result<()> {
                 subscription_id,
                 event,
             } => match subscription_id.as_str() {
-                "members" => session.on_member_list(&mut conn, &event, since).await?,
+                "members" => session.on_member_list(&event),
                 "notices" => session.on_notice(&mut conn, &event).await?,
                 _ => session.on_message(&mut conn, &event).await?,
             },
@@ -103,6 +104,7 @@ async fn session(agent: &Agent, shared: &Arc<Shared>) -> Result<()> {
             // in a DM reaches the webhook as a DM.
             RelayMessage::Eose { subscription_id } if subscription_id == "members" => {
                 conn.send_raw(&json!(["CLOSE", "members"])).await?;
+                session.subscribe(&mut conn, since).await?;
                 if live_mentions {
                     conn.send_raw(&json!(["REQ", "mentions", {
                         "kinds": [9], "#p": [me], "#t": ["buzz:mentions"], "since": since
@@ -130,22 +132,18 @@ async fn session(agent: &Agent, shared: &Arc<Shared>) -> Result<()> {
 struct Session<'a> {
     agent: &'a Agent,
     shared: &'a Arc<Shared>,
+    /// Every channel and DM the agent belongs to, all followed by one
+    /// subscription: one per channel would burst past the relay's quota.
+    channels: BTreeSet<String>,
     dms: HashSet<String>,
 }
 
 impl Session<'_> {
     /// A channel or DM the agent was already in when it connected.
-    async fn on_member_list(
-        &mut self,
-        conn: &mut NostrWsConnection,
-        event: &Event,
-        since: u64,
-    ) -> Result<()> {
-        let Some(channel) = tag(event, "d") else {
-            return Ok(());
-        };
-        let is_dm = tag(event, "t") == Some("dm");
-        self.follow(conn, channel, is_dm, since).await
+    fn on_member_list(&mut self, event: &Event) {
+        if let Some(channel) = tag(event, "d") {
+            self.join(channel, tag(event, "t") == Some("dm"));
+        }
     }
 
     /// The agent was added to (44100) or removed from (44101) a channel.
@@ -153,41 +151,42 @@ impl Session<'_> {
         let Some(channel) = tag(event, "h") else {
             return Ok(());
         };
+        let at = event.created_at.as_secs();
         match event.kind.as_u16() {
             44100 => {
-                let since = event
-                    .created_at
-                    .as_secs()
-                    .saturating_sub(INVITE_LOOKBACK_SECS);
-                let is_dm = tag(event, "t") == Some("dm");
-                self.follow(conn, channel, is_dm, since).await
+                self.join(channel, tag(event, "t") == Some("dm"));
+                // Look back for the mention that caused the invite.
+                self.subscribe(conn, at.saturating_sub(INVITE_LOOKBACK_SECS))
+                    .await
             }
             44101 => {
+                self.channels.remove(channel);
                 self.dms.remove(channel);
-                conn.send_raw(&json!(["CLOSE", format!("c:{channel}")]))
-                    .await?;
                 tracing::info!(agent = %self.agent.slug, %channel, "left channel");
-                Ok(())
+                self.subscribe(conn, at).await
             }
             _ => Ok(()),
         }
     }
 
-    async fn follow(
-        &mut self,
-        conn: &mut NostrWsConnection,
-        channel: &str,
-        is_dm: bool,
-        since: u64,
-    ) -> Result<()> {
+    fn join(&mut self, channel: &str, is_dm: bool) {
+        self.channels.insert(channel.to_owned());
         if is_dm {
             self.dms.insert(channel.to_owned());
         }
-        conn.send_raw(&json!(["REQ", format!("c:{channel}"), {
-            "kinds": MESSAGE_KINDS, "#h": [channel], "since": since
-        }]))
-        .await?;
-        tracing::debug!(agent = %self.agent.slug, %channel, is_dm, "following channel");
+    }
+
+    /// Follows every channel from `since`, replacing the previous subscription.
+    async fn subscribe(&self, conn: &mut NostrWsConnection, since: u64) -> Result<()> {
+        if self.channels.is_empty() {
+            conn.send_raw(&json!(["CLOSE", "channels"])).await?;
+        } else {
+            conn.send_raw(&json!(["REQ", "channels", {
+                "kinds": MESSAGE_KINDS, "#h": self.channels, "since": since
+            }]))
+            .await?;
+        }
+        tracing::debug!(agent = %self.agent.slug, channels = self.channels.len(), "following channels");
         Ok(())
     }
 
@@ -264,15 +263,17 @@ impl Session<'_> {
 /// Whether the relay stored this exact claim. Two bridge copies can sign the
 /// same claim id in the same second, so the signature tells whose it is.
 async fn relay_holds(agent: &Agent, claim: &Event) -> Result<bool> {
-    let mut last_error = None;
+    // An empty read is not an answer yet: the write may still be committing.
+    let mut last = Ok(None);
     for wait in CONFIRM_WAITS {
         tokio::time::sleep(Duration::from_secs(wait)).await;
-        match stored_signature(agent, claim).await {
-            Ok(stored) => return Ok(stored == Some(claim.sig)),
-            Err(err) => last_error = Some(err),
+        last = stored_signature(agent, claim).await;
+        if let Ok(Some(signature)) = &last {
+            return Ok(*signature == claim.sig);
         }
     }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no attempt made")))
+    // Never stored: the reconnect's replay claims the message again.
+    last.map(|_| false)
 }
 
 async fn stored_signature(
