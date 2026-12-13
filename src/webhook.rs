@@ -66,9 +66,10 @@ pub fn client() -> reqwest::Result<reqwest::Client> {
 /// Posts `payload` and returns the failure when the agent did not wake.
 ///
 /// It retries only when the webhook surely did not act on the call: the
-/// connection never opened, or the webhook answered 429 or 503. Any other
-/// failure, a timeout or a dropped response included, may come after the
-/// agent woke, so retrying it could wake the agent twice.
+/// connection never opened, or the webhook answered 429. Any other failure
+/// may come after the agent woke, so retrying it could wake the agent twice:
+/// a timeout, a dropped answer, or a 502, 503, or 504 that a proxy returns
+/// when the webhook dropped its answer.
 pub async fn deliver(
     client: &reqwest::Client,
     agent: &Agent,
@@ -107,10 +108,9 @@ async fn post(
     Ok(request.send().await?.status())
 }
 
-/// Statuses that say the webhook did not process the call.
+/// The one status that says the webhook did not process the call.
 fn not_processed(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
 }
 
 #[cfg(test)]
@@ -223,6 +223,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_503_is_not_sent_again() {
+        let (url, posts) = webhook(vec![Some("503 Service Unavailable"), Some("200 OK")]).await;
+        let agent = agent_with(&url);
+
+        let result = deliver(&client().unwrap(), &agent, &payload(&agent)).await;
+
+        assert!(result.unwrap_err().contains("503"));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn a_redirect_is_a_failed_call() {
         let (url, posts) = webhook(vec![Some("302 Found\r\nlocation: /maintenance")]).await;
         let agent = agent_with(&url);
@@ -234,8 +245,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_busy_webhook_is_called_again() {
-        let (url, posts) = webhook(vec![Some("503 Service Unavailable"), Some("200 OK")]).await;
+    async fn a_rate_limited_call_is_sent_again() {
+        let (url, posts) = webhook(vec![Some("429 Too Many Requests"), Some("200 OK")]).await;
         let agent = agent_with(&url);
 
         let result = deliver(&client().unwrap(), &agent, &payload(&agent)).await;

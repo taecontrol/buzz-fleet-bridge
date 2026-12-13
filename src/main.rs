@@ -20,12 +20,35 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(20);
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // The WebSocket client logs every frame it sends at debug level, the
-    // agent's NIP-OA tag included, so it stays at info whatever RUST_LOG says.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "info".into())
-        .add_directive("buzz_ws_client=info".parse()?);
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    // The WebSocket and HTTP stacks can log raw frames and headers, the
+    // agent's NIP-OA tag and webhook secrets included, so they stay at info
+    // whatever RUST_LOG says.
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+    let operator =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let quiet = tracing_subscriber::filter::Targets::new()
+        .with_default(tracing::Level::TRACE)
+        .with_targets(
+            [
+                "buzz_ws_client",
+                "tungstenite",
+                "tokio_tungstenite",
+                "reqwest",
+                "hyper",
+                "hyper_util",
+                "h2",
+            ]
+            .map(|target| (target, tracing::Level::INFO)),
+        );
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_filter(operator)
+                .with_filter(quiet),
+        )
+        .init();
 
     // reqwest and the WebSocket client both use rustls; pick its provider once.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

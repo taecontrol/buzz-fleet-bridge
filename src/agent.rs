@@ -21,6 +21,8 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(100);
 /// How far before a "you were added" notice to look for the mention that caused it.
 const INVITE_LOOKBACK_SECS: u64 = 5 * 60;
 const MAX_BACKOFF_SECS: u64 = 60;
+/// Waits before each attempt to read back a claim whose answer was lost.
+const CONFIRM_WAITS: [u64; 5] = [2, 4, 8, 16, 32];
 
 const CLAIM: &str = "👀";
 const FAILED: &str = "⚠️";
@@ -108,18 +110,14 @@ async fn session(agent: &Agent, shared: &Arc<Shared>) -> Result<()> {
                     .await?;
                 }
             }
-            // An empty reason answers a CLOSE the bridge sent itself.
+            // An empty reason answers a CLOSE the bridge sent itself. Any other
+            // means the agent stopped hearing something, so a new connection
+            // subscribes again and catches up.
             RelayMessage::Closed {
                 subscription_id,
                 message,
             } if !message.is_empty() => {
-                // Without live mentions the agent misses open channels it has
-                // not joined; a new connection subscribes again and catches up.
-                anyhow::ensure!(
-                    subscription_id != "mentions",
-                    "relay closed live mentions: {message}"
-                );
-                tracing::warn!(agent = %agent.slug, %subscription_id, %message, "relay closed a subscription");
+                anyhow::bail!("relay closed subscription {subscription_id}: {message}");
             }
             RelayMessage::Notice { message } => {
                 tracing::info!(agent = %agent.slug, %message, "relay notice");
@@ -204,8 +202,16 @@ impl Session<'_> {
         // stores one identical reaction per author and message and answers
         // "duplicate" to the next, so a replay or a second bridge stops here.
         let claim = reaction(self.agent, event, CLAIM)?;
-        let delivery_id = claim.id.to_hex();
-        let ok = conn.send_event(claim).await?;
+        let payload = Payload::new(self.agent, wake, event, claim.id.to_hex());
+        let ok = match conn.send_event(claim.clone()).await {
+            Ok(ok) => ok,
+            Err(err) => {
+                // The relay may have stored the 👀 before the connection
+                // dropped. Its stored copy decides whether this claim won.
+                self.wake(payload, event, Some(claim));
+                return Err(err.into());
+            }
+        };
         if !ok.accepted {
             // A busy relay refuses for now: a new connection replays the
             // message and claims it again. Any other refusal is final.
@@ -220,12 +226,28 @@ impl Session<'_> {
             return Ok(());
         }
 
-        tracing::info!(agent = %self.agent.slug, message_id = %event.id, wake = wake.as_str(), "waking agent");
-        let payload = Payload::new(self.agent, wake, event, delivery_id);
+        self.wake(payload, event, None);
+        Ok(())
+    }
+
+    /// Calls the webhook in the background. `unconfirmed` is a claim whose
+    /// answer was lost: the agent wakes only if the relay holds that very claim.
+    fn wake(&self, payload: Payload, message: &Event, unconfirmed: Option<Event>) {
         let agent = self.agent.clone();
         let shared = Arc::clone(self.shared);
-        let message = event.clone();
+        let message = message.clone();
         self.shared.calls.spawn(async move {
+            if let Some(claim) = unconfirmed {
+                match relay_holds(&agent, &claim).await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(err) => {
+                        tracing::error!(agent = %agent.slug, message_id = %message.id, error = %format!("{err:#}"), "could not confirm the claim, so the agent may not wake");
+                        return;
+                    }
+                }
+            }
+            tracing::info!(agent = %agent.slug, message_id = %message.id, wake = payload.event, "waking agent");
             match webhook::deliver(&shared.http, &agent, &payload).await {
                 Ok(()) => tracing::info!(agent = %agent.slug, message_id = %message.id, "webhook accepted"),
                 Err(failure) => {
@@ -236,8 +258,48 @@ impl Session<'_> {
                 }
             }
         });
-        Ok(())
     }
+}
+
+/// Whether the relay stored this exact claim. Two bridge copies can sign the
+/// same claim id in the same second, so the signature tells whose it is.
+async fn relay_holds(agent: &Agent, claim: &Event) -> Result<bool> {
+    let mut last_error = None;
+    for wait in CONFIRM_WAITS {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        match stored_signature(agent, claim).await {
+            Ok(stored) => return Ok(stored == Some(claim.sig)),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no attempt made")))
+}
+
+async fn stored_signature(
+    agent: &Agent,
+    claim: &Event,
+) -> Result<Option<nostr::secp256k1::schnorr::Signature>> {
+    let mut conn = NostrWsConnection::connect_authenticated(
+        &agent.relay_url,
+        &agent.keys,
+        Some(&agent.auth_tag),
+    )
+    .await?;
+    conn.send_raw(&json!(["REQ", "claim", {"ids": [claim.id.to_hex()]}]))
+        .await?;
+    let mut stored = None;
+    loop {
+        match conn.next_event(Duration::from_secs(15)).await? {
+            RelayMessage::Event { event, .. } if event.id == claim.id => stored = Some(event.sig),
+            RelayMessage::Eose { .. } => break,
+            RelayMessage::Closed { message, .. } => {
+                anyhow::bail!("relay refused the read: {message}")
+            }
+            _ => {}
+        }
+    }
+    let _ = conn.disconnect().await;
+    Ok(stored)
 }
 
 /// Adds the ⚠️ reaction on a short-lived connection of its own.
@@ -276,14 +338,18 @@ async fn relay_has_live_mentions(http: &reqwest::Client, relay_url: &str) -> Res
     let info_url = relay_url
         .replacen("wss://", "https://", 1)
         .replacen("ws://", "http://", 1);
-    let info: serde_json::Value = http
+    let response = http
         .get(&info_url)
         .header("Accept", "application/nostr+json")
         .timeout(Duration::from_secs(10))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    // The HTTP client follows no redirects, so a 3xx is a failure too.
+    anyhow::ensure!(
+        response.status().is_success(),
+        "answered {}",
+        response.status()
+    );
+    let info: serde_json::Value = response.json().await?;
     Ok(info.get("live_mentions").is_some_and(|v| !v.is_null()))
 }
