@@ -1,0 +1,289 @@
+//! One agent's connection: sign in, follow its channels, claim and wake.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use buzz_ws_client::{NostrWsConnection, RelayMessage};
+use nostr::{Event, EventBuilder, PublicKey, Tag, Timestamp};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::config::Agent;
+use crate::health::Board;
+use crate::wake::{self, tag, MESSAGE_KINDS};
+use crate::webhook::{self, Payload};
+
+/// The relay pings every 30 seconds. Silence this long means the connection is dead.
+const SILENCE_LIMIT: Duration = Duration::from_secs(100);
+/// How far before a "you were added" notice to look for the mention that caused it.
+const INVITE_LOOKBACK_SECS: u64 = 5 * 60;
+const MAX_BACKOFF_SECS: u64 = 60;
+
+const CLAIM: &str = "👀";
+const FAILED: &str = "⚠️";
+
+/// What every agent connection shares.
+pub struct Shared {
+    pub http: reqwest::Client,
+    pub fleet: HashSet<PublicKey>,
+    pub catchup: Duration,
+    pub board: Board,
+    pub calls: TaskTracker,
+}
+
+/// Keeps the agent connected until `stop` fires, reconnecting with growing waits.
+pub async fn run(agent: Agent, shared: Arc<Shared>, stop: CancellationToken) {
+    let mut backoff = 1;
+    loop {
+        let started = Instant::now();
+        let error = tokio::select! {
+            result = session(&agent, &shared) => match result {
+                Ok(()) => "connection ended".to_owned(),
+                Err(err) => format!("{err:#}"),
+            },
+            () = stop.cancelled() => return,
+        };
+        tracing::warn!(agent = %agent.slug, %error, "disconnected");
+        shared.board.disconnected(&agent.slug, error);
+        if started.elapsed() > Duration::from_secs(MAX_BACKOFF_SECS) {
+            backoff = 1;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+            () = stop.cancelled() => return,
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF_SECS);
+    }
+}
+
+async fn session(agent: &Agent, shared: &Arc<Shared>) -> Result<()> {
+    let live_mentions = relay_has_live_mentions(&shared.http, &agent.relay_url)
+        .await
+        .context("cannot read the relay's NIP-11 document")?;
+    let mut conn = NostrWsConnection::connect_authenticated(
+        &agent.relay_url,
+        &agent.keys,
+        Some(&agent.auth_tag),
+    )
+    .await
+    .context("sign-in failed")?;
+    shared.board.connected(&agent.slug);
+    tracing::info!(agent = %agent.slug, live_mentions, "connected");
+
+    let me = agent.pubkey().to_hex();
+    let now = Timestamp::now().as_secs();
+    let since = now.saturating_sub(shared.catchup.as_secs());
+
+    conn.send_raw(&json!(["REQ", "members", {"kinds": [39002], "#p": [me], "limit": 1000}]))
+        .await?;
+    conn.send_raw(&json!(["REQ", "notices", {"kinds": [44100, 44101], "#p": [me], "since": now}]))
+        .await?;
+
+    let mut session = Session {
+        agent,
+        shared,
+        dms: HashSet::new(),
+    };
+    loop {
+        match conn.next_event(SILENCE_LIMIT).await? {
+            RelayMessage::Event {
+                subscription_id,
+                event,
+            } => match subscription_id.as_str() {
+                "members" => session.on_member_list(&mut conn, &event, since).await?,
+                "notices" => session.on_notice(&mut conn, &event).await?,
+                _ => session.on_message(&mut conn, &event).await?,
+            },
+            // Live mentions start only once the DMs are known, so a mention
+            // in a DM reaches the webhook as a DM.
+            RelayMessage::Eose { subscription_id } if subscription_id == "members" => {
+                conn.send_raw(&json!(["CLOSE", "members"])).await?;
+                if live_mentions {
+                    conn.send_raw(&json!(["REQ", "mentions", {
+                        "kinds": [9], "#p": [me], "#t": ["buzz:mentions"], "since": since
+                    }]))
+                    .await?;
+                }
+            }
+            // An empty reason answers a CLOSE the bridge sent itself.
+            RelayMessage::Closed {
+                subscription_id,
+                message,
+            } if !message.is_empty() => {
+                // Without live mentions the agent misses open channels it has
+                // not joined; a new connection subscribes again and catches up.
+                anyhow::ensure!(
+                    subscription_id != "mentions",
+                    "relay closed live mentions: {message}"
+                );
+                tracing::warn!(agent = %agent.slug, %subscription_id, %message, "relay closed a subscription");
+            }
+            RelayMessage::Notice { message } => {
+                tracing::info!(agent = %agent.slug, %message, "relay notice");
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Session<'a> {
+    agent: &'a Agent,
+    shared: &'a Arc<Shared>,
+    dms: HashSet<String>,
+}
+
+impl Session<'_> {
+    /// A channel or DM the agent was already in when it connected.
+    async fn on_member_list(
+        &mut self,
+        conn: &mut NostrWsConnection,
+        event: &Event,
+        since: u64,
+    ) -> Result<()> {
+        let Some(channel) = tag(event, "d") else {
+            return Ok(());
+        };
+        let is_dm = tag(event, "t") == Some("dm");
+        self.follow(conn, channel, is_dm, since).await
+    }
+
+    /// The agent was added to (44100) or removed from (44101) a channel.
+    async fn on_notice(&mut self, conn: &mut NostrWsConnection, event: &Event) -> Result<()> {
+        let Some(channel) = tag(event, "h") else {
+            return Ok(());
+        };
+        match event.kind.as_u16() {
+            44100 => {
+                let since = event
+                    .created_at
+                    .as_secs()
+                    .saturating_sub(INVITE_LOOKBACK_SECS);
+                let is_dm = tag(event, "t") == Some("dm");
+                self.follow(conn, channel, is_dm, since).await
+            }
+            44101 => {
+                self.dms.remove(channel);
+                conn.send_raw(&json!(["CLOSE", format!("c:{channel}")]))
+                    .await?;
+                tracing::info!(agent = %self.agent.slug, %channel, "left channel");
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn follow(
+        &mut self,
+        conn: &mut NostrWsConnection,
+        channel: &str,
+        is_dm: bool,
+        since: u64,
+    ) -> Result<()> {
+        if is_dm {
+            self.dms.insert(channel.to_owned());
+        }
+        conn.send_raw(&json!(["REQ", format!("c:{channel}"), {
+            "kinds": MESSAGE_KINDS, "#h": [channel], "since": since
+        }]))
+        .await?;
+        tracing::debug!(agent = %self.agent.slug, %channel, is_dm, "following channel");
+        Ok(())
+    }
+
+    async fn on_message(&mut self, conn: &mut NostrWsConnection, event: &Event) -> Result<()> {
+        let in_dm = wake::channel_id(event).is_some_and(|c| self.dms.contains(c));
+        let Some(wake) = wake::decide(event, &self.agent.pubkey(), in_dm, &self.shared.fleet)
+        else {
+            return Ok(());
+        };
+
+        // The claim is the only record that a message was handled. The relay
+        // stores one identical reaction per author and message and answers
+        // "duplicate" to the next, so a replay or a second bridge stops here.
+        let claim = reaction(self.agent, event, CLAIM)?;
+        let delivery_id = claim.id.to_hex();
+        let ok = conn.send_event(claim).await?;
+        if !ok.accepted {
+            // A busy relay refuses for now: a new connection replays the
+            // message and claims it again. Any other refusal is final.
+            anyhow::ensure!(
+                !is_temporary(&ok.message),
+                "relay could not take the claim yet: {}",
+                ok.message
+            );
+            if !ok.message.starts_with("duplicate") {
+                tracing::warn!(agent = %self.agent.slug, message_id = %event.id, reason = %ok.message, "could not claim message");
+            }
+            return Ok(());
+        }
+
+        tracing::info!(agent = %self.agent.slug, message_id = %event.id, wake = wake.as_str(), "waking agent");
+        let payload = Payload::new(self.agent, wake, event, delivery_id);
+        let agent = self.agent.clone();
+        let shared = Arc::clone(self.shared);
+        let message = event.clone();
+        self.shared.calls.spawn(async move {
+            match webhook::deliver(&shared.http, &agent, &payload).await {
+                Ok(()) => tracing::info!(agent = %agent.slug, message_id = %message.id, "webhook accepted"),
+                Err(failure) => {
+                    tracing::error!(agent = %agent.slug, message_id = %message.id, %failure, "agent did not wake");
+                    if let Err(err) = mark_failed(&agent, &message).await {
+                        tracing::error!(agent = %agent.slug, error = %format!("{err:#}"), "could not add the failure reaction");
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Adds the ⚠️ reaction on a short-lived connection of its own.
+async fn mark_failed(agent: &Agent, message: &Event) -> Result<()> {
+    let mut conn = NostrWsConnection::connect_authenticated(
+        &agent.relay_url,
+        &agent.keys,
+        Some(&agent.auth_tag),
+    )
+    .await?;
+    let ok = conn.send_event(reaction(agent, message, FAILED)?).await?;
+    let _ = conn.disconnect().await;
+    anyhow::ensure!(
+        ok.accepted || ok.message.starts_with("duplicate"),
+        "relay refused: {}",
+        ok.message
+    );
+    Ok(())
+}
+
+fn reaction(agent: &Agent, message: &Event, emoji: &str) -> Result<Event> {
+    let mut builder: EventBuilder = buzz_sdk::build_reaction(message.id, emoji)?;
+    if let Some(channel) = wake::channel_id(message) {
+        builder = builder.tag(Tag::parse(["h", channel])?);
+    }
+    Ok(builder.sign_with_keys(&agent.keys)?)
+}
+
+/// NIP-01 refusals that mean "not now" rather than "never".
+fn is_temporary(refusal: &str) -> bool {
+    refusal.starts_with("rate-limited:") || refusal.starts_with("error:")
+}
+
+/// Whether the relay advertises live mention subscriptions in its NIP-11 document.
+async fn relay_has_live_mentions(http: &reqwest::Client, relay_url: &str) -> Result<bool> {
+    let info_url = relay_url
+        .replacen("wss://", "https://", 1)
+        .replacen("ws://", "http://", 1);
+    let info: serde_json::Value = http
+        .get(&info_url)
+        .header("Accept", "application/nostr+json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(info.get("live_mentions").is_some_and(|v| !v.is_null()))
+}
