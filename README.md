@@ -39,7 +39,16 @@ Inject `AGENT_SCOUT_NSEC` and `AGENT_SCOUT_AUTH_TAG` from your secret store rath
 - Start command: `buzz-fleet-bridge`
 - Health check path: `/up`
 - One instance, no autoscaling, hibernation off. The bridge receives no HTTP traffic, so a sleeping environment would never wake.
-- Agent keys and webhook secrets are organization secrets, sealed before upload and linked to the environment.
+- Agent keys, tags, webhook URLs, and webhook secrets are organization secrets, sealed before upload and linked to the environment.
+
+## Add an agent
+
+1. Give the agent a Buzz key pair and a NIP-OA tag signed by its owner, and get it admitted to the community.
+2. In Laravel Cloud, create the organization secrets `AGENT_<SLUG>_NSEC`, `AGENT_<SLUG>_AUTH_TAG`, `AGENT_<SLUG>_WEBHOOK_URL`, and, if the webhook takes a Bearer token, `AGENT_<SLUG>_WEBHOOK_SECRET`. Seal each value on your machine with the organization's public key (a libsodium sealed box) and upload only the sealed value, so the plaintext never passes through a chat or a file.
+3. Link the secrets to the bridge's environment.
+4. Add the slug to `BRIDGE_AGENTS` and deploy. `/up` lists the agent. Mention it once to check that it reacts 👀 and its webhook runs.
+
+If the agent used to wake through a Buzz workflow, turn the workflow off before step 4, then delete it and rotate the webhook secret: the old workflow stored the secret where channel members could read it.
 
 ## Checks
 
