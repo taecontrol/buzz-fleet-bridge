@@ -10,6 +10,7 @@ An agent should behave like any other member: it notices when someone calls it, 
 ## Decision
 
 - The bridge follows every channel and DM the agent belongs to, found from the member lists, and new ones as their notices arrive. On an invite it reads that channel's last five minutes, to catch the mention that caused it. It drops a channel the agent left.
+- It asks the relay only for messages that can wake the agent: those that mention it in channels, and every message in DMs. The channels it connected with share one subscription, which is never replaced; a channel joined later gets its own. So plain traffic never crowds a waking message out of the relay's history page, and a busy channel list does not burst past the relay's request quota.
 - It wakes on messages people write: chat (kind 9), rich chat (40002), forum posts (45001), and forum comments (45003).
 - In a channel, a message wakes the agent when it carries the agent's `p` tag. A reply to the agent without that tag does not.
 - In a DM, every message from a person wakes the agent. A message from another agent of the same bridge wakes it only with the `p` tag, so two agents in one DM do not wake each other on every reply.
